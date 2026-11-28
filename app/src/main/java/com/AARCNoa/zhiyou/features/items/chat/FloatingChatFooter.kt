@@ -76,9 +76,19 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
     @Volatile
     private var appliedGapPx = -1
 
-    /** 已经装过监视器的 footer，避免 onResume / 重复 attach 时叠加 listener。 */
-    private val watchedFooters: MutableSet<ChatFooter> =
-        java.util.Collections.newSetFromMap(java.util.WeakHashMap())
+    /**
+     * 已经装过监视器的 footer → 装它的那个 ViewTreeObserver + listener。
+     *
+     * 必须把 observer 一起存下来：footer detach 之后再调 `view.getViewTreeObserver()`
+     * 拿到的是一个新的「游离」observer，往里 remove 摘不掉原来那个窗口上的 listener。
+     */
+    private class FooterWatch(
+        val observer: ViewTreeObserver,
+        val listener: ViewTreeObserver.OnPreDrawListener,
+    )
+
+    private val watchedFooters: MutableMap<ChatFooter, FooterWatch> =
+        java.util.Collections.synchronizedMap(java.util.WeakHashMap<ChatFooter, FooterWatch>())
 
     override fun onEnable() {
         val reflekt = ChatFooter::class.reflekt()
@@ -97,6 +107,12 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
             applySideMargins(footer)
             syncBottomGap(footer)
             watchBottomGap(footer)
+        }
+
+        // 离开聊天页时把每帧监视摘掉：否则 listener 会留在窗口的 ViewTreeObserver 上，
+        // 在 footer 已经脱离布局、height 变成 0 的后续帧里继续跑 —— 这次闪退就是这么来的。
+        reflekt.firstMethod { name = "onDetachedFromWindow" }.hookAfter {
+            unwatchBottomGap(thisObject as ChatFooter)
         }
 
         // Notification jump (and other non-standard entry paths) can bypass the normal
@@ -120,20 +136,35 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
 
         footer.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
-                val parent = view.parent as? View
-                // 微信自己的位移（表情面板展开 / 键盘避让）只要出现，就一点都不裁。
-                // 面板本来就从 footer 的「屏幕外那段」滑进来，裁一刀正好把它裁没 ——
-                // 之前「点 + 号弹不出面板」就是这么来的。
-                val weChatShift = -view.translationY - appliedGapPx
-                val visibleBottom = if (weChatShift > 1f || parent == null || parent.height <= 0) {
-                    view.height.coerceAtLeast(1)
-                } else {
-                    // 面板收起、只有我们自己的抬升：裁掉屏幕外那段面板区，
-                    // 底部缝隙才不会被面板白底填住。用 view.top（不含 translation）算，
-                    // 抬升多少就正好露出多少。
-                    (parent.height - view.top).coerceIn(1, view.height)
+                val width = view.width.coerceAtLeast(1)
+                try {
+                    val height = view.height
+                    // height == 0 表示这一帧还/已经没有布局（新建未测量、切页时被收回）。
+                    // 此时 parent 很可能已有高度，旧写法 (parent.height - top).coerceIn(1, view.height)
+                    // 会构造出 1..0 的空区间，抛 IllegalArgumentException 把整个微信进程带崩。
+                    if (height <= 0) {
+                        outline.setRoundRect(0, 0, width, 1, radiusPx)
+                        return
+                    }
+                    val parent = view.parent as? View
+                    // 微信自己的位移（表情面板展开 / 键盘避让）只要出现，就一点都不裁。
+                    // 面板本来就从 footer 的「屏幕外那段」滑进来，裁一刀正好把它裁没 ——
+                    // 之前「点 + 号弹不出面板」就是这么来的。
+                    val weChatShift = -view.translationY - appliedGapPx
+                    val visibleBottom = if (weChatShift > 1f || parent == null || parent.height <= 0) {
+                        height
+                    } else {
+                        // 面板收起、只有我们自己的抬升：裁掉屏幕外那段面板区，
+                        // 底部缝隙才不会被面板白底填住。用 view.top（不含 translation）算，
+                        // 抬升多少就正好露出多少。
+                        (parent.height - view.top).coerceIn(1, height)
+                    }
+                    outline.setRoundRect(0, 0, width, visibleBottom, radiusPx)
+                } catch (t: Throwable) {
+                    // getOutline 是在 performTraversals 里被同步调用的，这里抛任何异常都等于
+                    // 直接杀微信。兜底画 1px 轮廓（等于不裁），下一帧再算正确值。
+                    runCatching { outline.setRoundRect(0, 0, width, 1, 0f) }
                 }
-                outline.setRoundRect(0, 0, view.width, visibleBottom, radiusPx)
             }
         }
         footer.clipToOutline = true
@@ -212,8 +243,7 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
      * ViewTreeObserver（attach 时会被换掉，listener 随之丢失）。
      */
     private fun watchBottomGap(footer: ChatFooter) {
-        if (watchedFooters.contains(footer)) return
-        watchedFooters.add(footer)
+        if (watchedFooters.containsKey(footer)) return
         footer.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
             if (view is ChatFooter) {
                 syncBottomGap(view)
@@ -222,7 +252,9 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                 view.invalidateOutline()
             }
         }
-        footer.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+        val observer = footer.viewTreeObserver
+        if (!observer.isAlive) return
+        val listener = object : ViewTreeObserver.OnPreDrawListener {
             private var lastShift = Float.NaN
             override fun onPreDraw(): Boolean {
                 // 只有「微信刚写了新位移」时才需要跟随（含键盘/面板动画的每一帧）。
@@ -235,7 +267,16 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                 }
                 return true
             }
-        })
+        }
+        observer.addOnPreDrawListener(listener)
+        watchedFooters[footer] = FooterWatch(observer, listener)
+    }
+
+    /** 摘掉 [watchBottomGap] 装的监听。footer detach 时必须调用，否则窗口上会一直留着一个
+     *  盯着已失效 footer 的回调（并把它钉在内存里）。 */
+    private fun unwatchBottomGap(footer: ChatFooter) {
+        val watch = watchedFooters.remove(footer) ?: return
+        if (watch.observer.isAlive) watch.observer.removeOnPreDrawListener(watch.listener)
     }
 
     /** 设置页点「确定」后立刻应用到已经存在的输入栏，不用退出聊天页重进。 */
