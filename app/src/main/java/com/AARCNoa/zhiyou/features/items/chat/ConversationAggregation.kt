@@ -1758,20 +1758,29 @@ object ConversationAggregation : ClickableFeature(),
     /** Global fallback: tint injected mention/chat-count text wherever a TextView renders it. */
     private fun hookTextViewSetText() {
         if (methodTextViewSetText.isPlaceholder) return
-        methodTextViewSetText.hookBefore {
-            val a = args ?: return@hookBefore
-            val text = a.getOrNull(0) as? CharSequence ?: return@hookBefore
-            val s0 = text.toString()
-            if (folderTitleNames().contains(s0)) {
-                if (folderTitleEnabled) {
-                a[0] = android.text.SpannableString(s0).apply { setSpan(android.text.style.ForegroundColorSpan(MENTION_TITLE_BLUE), 0, s0.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
-                }
-                return@hookBefore
+
+        // 8.0.80 上这个 matcher 的候选里，index 0 会落在接口声明的抽象方法上
+        // (`public abstract void al1.h.setText(java.lang.CharSequence)`)。
+        // XposedBridge.hookMethod 对抽象方法直接抛 IllegalArgumentException，而
+        // BaseFeature.enable() 捕获后会 unhookAll() 回滚 —— 归拢剩下几十个 hook 全部被摘掉，
+        // 自检显示「Hook 未安装 / 失效」，进盒子只有空列表（日志 22:38:11.306 就是这个栈）。
+        // 因此这里不再用委托的单个 method，而是逐个候选自筛自兜底。
+        val candidates = runCatching { methodTextViewSetText.candidateMethods() }
+            .getOrDefault(emptyList())
+            .filter { m ->
+                !java.lang.reflect.Modifier.isAbstract(m.modifiers) &&
+                    !java.lang.reflect.Modifier.isNative(m.modifiers) &&
+                    !m.declaringClass.isInterface
             }
-            val tinted = tintMention(s0, (thisObject as? View)?.context)
-            if (tinted != null) {
-                a[0] = tinted
-            }
+        var hooked = 0
+        for (m in candidates) {
+            runCatching {
+                m.hookBefore { replaceSetTextParam(args, thisObject) }
+            }.onSuccess { hooked++ }
+                .onFailure { WeLogger.w(TAG, "跳过 setText 候选 ${m.declaringClass.name}: ${it.message}") }
+        }
+        if (hooked == 0) {
+            WeLogger.w(TAG, "没有可用的 setText 候选，仅依赖 TextView.setText 兜底")
         }
 
         // 兜底：hook 基类 TextView.setText，覆盖不 override 的 TextView 子类
@@ -1779,15 +1788,34 @@ object ConversationAggregation : ClickableFeature(),
             val baseSetText = android.widget.TextView::class.java
                 .getMethod("setText", java.lang.CharSequence::class.java)
             baseSetText.hookBeforeDirectly {
-                val a = args ?: return@hookBeforeDirectly
-                val text = a.getOrNull(0) as? CharSequence ?: return@hookBeforeDirectly
-                val tinted = tintMention(text.toString(), (thisObject as? View)?.context)
-                if (tinted != null) {
-                    a[0] = tinted
-                }
+                replaceSetTextParam(args, thisObject)
             }
         }.onFailure { WeLogger.w(TAG, "hook TextView.setText failed", it) }
 
+    }
+
+    /** 把 [args] 里的 CharSequence 换成染色后的 Spannable；不需要染色就保持原值。 */
+    private fun replaceSetTextParam(args: Array<Any?>?, self: Any?) {
+        val a = args ?: return
+        val text = a.getOrNull(0) as? CharSequence ?: return
+        val s0 = text.toString()
+        if (folderTitleNames().contains(s0)) {
+            if (folderTitleEnabled) {
+                a[0] = android.text.SpannableString(s0).apply {
+                    setSpan(
+                        android.text.style.ForegroundColorSpan(MENTION_TITLE_BLUE),
+                        0,
+                        s0.length,
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                }
+            }
+            return
+        }
+        val tinted = tintMention(s0, (self as? View)?.context)
+        if (tinted != null) {
+            a[0] = tinted
+        }
     }
 
     private fun hookConversationStorageUpdateUnread() {
@@ -1802,18 +1830,44 @@ object ConversationAggregation : ClickableFeature(),
 
     private fun launchFolderContainer(source: Any?, folderId: String) {
         val context = source as? Context ?: return
+        // 8.0.80 上微信的会话盒子页对自定义 parentRef 支持不稳定：盒子为空时打开只会得到
+        // 空白页，看起来像「点进去没内容」。先查一次成员数，为 0 就直接说清楚，不进空白页。
+        // 查询失败（-1）时不拦，交给微信自己处理。
+        val folded = runCatching {
+            withQueryRewriteSuppressed {
+                WeDatabaseApi.rawQuery(
+                    "SELECT COUNT(*) FROM ${ConversationTable.NAME} WHERE ${ConversationTable.PARENT_REF} = ?",
+                    arrayOf<Any>(folderId),
+                ).use { cursor -> if (cursor.moveToFirst()) cursor.getInt(0) else 0 }
+            }
+        }.getOrDefault(-1)
+        if (folded == 0) {
+            showToast(context, "这个收纳盒子是空的：会话可能已被移出或删除")
+            WeLogger.w(TAG, "打开空文件夹已拦截：$folderId")
+            return
+        }
         val intent = Intent().apply {
             setClassName(context, CONTAINER_UI_NAME)
             applyFolderContainerIntent(this, folderId)
         }
-        context.startActivity(intent)
+        runCatching { context.startActivity(intent) }
+            .onFailure { error ->
+                WeLogger.e(TAG, "打开收纳盒子失败：$folderId", error)
+                showToast(context, "打开收纳盒子失败：${error.message ?: "未知错误"}")
+            }
     }
 
     private fun applyFolderContainerIntent(intent: Intent, folderId: String) {
+        // 只传「盒子归谁」。之前把 folderId 同时塞进 Contact_ChatRoomId / room_name，
+        // 微信会拿它当群聊 / 联系人去查，查不到就是一页空白 —— 8.0.80 上尤其明显。
+        // 标题由 configureFolderActivity 用 setTitle 覆盖，不依赖这些 extra。
         intent.putExtra(WeChatIntentExtra.CONTACT_USER, folderId)
-        intent.putExtra(WeChatIntentExtra.CONTACT_CHAT_ROOM_ID, folderId)
-        intent.putExtra(WeChatIntentExtra.ROOM_NAME, folderId)
+        intent.putExtra(WeChatIntentExtra.ROOM_NAME, folderTitleOf(folderId).ifBlank { "收纳盒子" })
     }
+
+    /** 盒子标题：优先用户起的名，取不到时给个中性词，避免把 folderId 露在标题上。 */
+    private fun folderTitleOf(folderId: String): String =
+        runCatching { folderById(folderId)?.name }.getOrNull().orEmpty()
 
     private fun configureFolderActivity(activity: BaseConversationUI) {
         val folder = folderById(activeFolderId ?: return) ?: return
